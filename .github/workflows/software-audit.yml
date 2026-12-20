@@ -86,6 +86,7 @@ jobs:
             audit-output/report.txt
             audit-output/semgrep.json
             audit-output/semgrep-errors.txt
+            audit-output/clamav-source.txt
           retention-days: 3
           if-no-files-found: warn
   

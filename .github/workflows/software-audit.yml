@@ -52,11 +52,26 @@ jobs:
           echo "$RUNNER_TEMP/audit-tools/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/audit-tools/bin/semgrep" --version
 
+      - name: "准备 ClamAV 并更新病毒库"
+        id: clam-prep
+        continue-on-error: true
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo timeout 120 apt-get update -qq
+          sudo timeout 180 apt-get install -y clamav clamav-freshclam
+          sudo systemctl stop clamav-freshclam.service || true
+          sudo timeout 180 freshclam --stdout
+          clamscan --version
+          
       - name: "执行源码检查"
         env:
           TARGET_REPO: ${{ inputs.repo_url }}
           TARGET_VERSION: ${{ inputs.version }}
           GH_API_TOKEN: ${{ github.token }}
+          CLAM_PREP_STATUS: ${{ steps.clam-prep.outcome }}
+
         shell: bash
         run: |
           set -euo pipefail

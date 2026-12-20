@@ -14,7 +14,7 @@ on:
         default: "2.1.12"
         type: string
       asset_name:
-        description: "实际准备使用的附件完整名称"
+        description: "准备使用的 EXE、MSI 或 ZIP 附件完整名称"
         required: true
         default: "grepWin-2.1.12-x64.msi"
         type: string
@@ -24,11 +24,12 @@ permissions:
 
 jobs:
   scan:
-    name: "源码、依赖、安装包杀毒与签名"
+    name: "加固初筛与 MSI 静态检查"
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
 
     outputs:
+      selftest_status: ${{ steps.selftest.outcome }}
       semgrep_status: ${{ steps.semgrep.outcome }}
       tools_status: ${{ steps.tools.outcome }}
       scan_status: ${{ steps.execute.outcome }}
@@ -38,6 +39,13 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+
+      - name: "自动检查加固逻辑"
+        id: selftest
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 audit_hardened.py self-test
 
       - name: "恢复扫描工具下载缓存"
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
@@ -62,40 +70,42 @@ jobs:
           echo "$RUNNER_TEMP/audit-tools/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/audit-tools/bin/semgrep" --version
 
-      - name: "准备 ClamAV、签名工具并更新病毒库"
+      - name: "准备 ClamAV、签名及 MSI 只读工具"
         id: tools
         continue-on-error: true
-        timeout-minutes: 9
+        timeout-minutes: 10
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p all-output
           {
             sudo timeout 120 apt-get update -qq
-            sudo timeout 180 apt-get install -y \
-              clamav clamav-freshclam osslsigncode ca-certificates
+            sudo timeout 240 apt-get install -y \
+              clamav clamav-freshclam osslsigncode \
+              ca-certificates msitools
             sudo systemctl stop clamav-freshclam.service || true
             sudo sed -i '/^[[:space:]]*NotifyClamd[[:space:]]/d' \
               /etc/clamav/freshclam.conf
             sudo timeout 180 freshclam --stdout
             clamscan --version
+            command -v osslsigncode
+            command -v msiinfo
           } > all-output/tools-prepare.txt 2>&1
 
-      - name: "执行所有无 VirusTotal 密钥的检查"
+      - name: "执行加固初筛"
         id: execute
+        continue-on-error: true
         env:
           TARGET_REPO: ${{ inputs.repo_url }}
           TARGET_VERSION: ${{ inputs.version }}
           TARGET_ASSET: ${{ inputs.asset_name }}
           GH_API_TOKEN: ${{ github.token }}
           TOOLS_STATUS: ${{ steps.tools.outcome }}
+          SEMGREP_STATUS: ${{ steps.semgrep.outcome }}
         shell: bash
         run: |
           set -euo pipefail
-          # 旧源码程序仍需要这个环境变量。
-          # 写到临时文件，避免在网页显示重复的源码摘要。
-          export GITHUB_STEP_SUMMARY="$RUNNER_TEMP/source-summary-internal.md"
-          python3 audit_all.py scan
+          python3 audit_hardened.py scan
 
       - name: "保存内部扫描证据"
         if: ${{ always() }}
@@ -109,7 +119,7 @@ jobs:
           if-no-files-found: error
 
   report:
-    name: "生成一份可复制给 AI 的报告"
+    name: "生成唯一 AI 审查报告"
     needs: scan
     if: ${{ always() }}
     runs-on: ubuntu-24.04
@@ -121,7 +131,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: "取得本次扫描结果"
+      - name: "取得本次扫描证据"
         id: download
         continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
@@ -146,18 +156,20 @@ jobs:
             cp -a received/audit-output/. audit-output/
           fi
 
-      - name: "查询 VirusTotal 历史记录"
+      - name: "仅查询已验证安装包的 VirusTotal 历史记录"
         id: vt
         if: ${{ always() }}
         continue-on-error: true
         timeout-minutes: 3
         env:
+          TARGET_REPO: ${{ inputs.repo_url }}
+          TARGET_VERSION: ${{ inputs.version }}
+          TARGET_ASSET: ${{ inputs.asset_name }}
           VT_API_KEY: ${{ secrets.VT_API_KEY }}
         shell: bash
         run: |
           set -euo pipefail
-          # 原程序生成内部总报告，但不重复显示网页摘要。
-          env -u GITHUB_STEP_SUMMARY python3 audit_all.py vt
+          env -u GITHUB_STEP_SUMMARY python3 audit_hardened.py vt
 
       - name: "生成单一文本报告并显示在摘要页"
         if: ${{ always() }}
@@ -166,6 +178,7 @@ jobs:
           TARGET_VERSION: ${{ inputs.version }}
           TARGET_ASSET: ${{ inputs.asset_name }}
           SCAN_JOB_STATUS: ${{ needs.scan.result }}
+          SELFTEST_STATUS: ${{ needs.scan.outputs.selftest_status }}
           SCAN_STEP_STATUS: ${{ needs.scan.outputs.scan_status }}
           SEMGREP_STATUS: ${{ needs.scan.outputs.semgrep_status }}
           TOOLS_STATUS: ${{ needs.scan.outputs.tools_status }}
@@ -174,9 +187,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 make_ai_report.py
+          python3 audit_hardened.py report
 
-      - name: "保存唯一的最终报告文件"
+      - name: "保存唯一最终报告"
         if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

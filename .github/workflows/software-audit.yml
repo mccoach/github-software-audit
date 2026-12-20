@@ -1,0 +1,58 @@
+name: "02 软件检查（搭建中：源码阶段）"
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_url:
+        description: "公开 GitHub 仓库地址"
+        required: true
+        default: "https://github.com/microsoft/PowerToys"
+        type: string
+      version:
+        description: "发布版本标签；默认 latest"
+        required: true
+        default: "latest"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  source-audit:
+    name: "下载源码并生成中文报告"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: "读取检测平台自己的程序"
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: "恢复扫描器下载缓存"
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ~/.cache/pip
+          key: source-audit-pip-${{ runner.os }}-${{ runner.arch }}-v1
+          restore-keys: |
+            source-audit-pip-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: "准备 Semgrep 社区版"
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/audit-tools"
+          "$RUNNER_TEMP/audit-tools/bin/python" -m pip install \
+            --disable-pip-version-check semgrep
+          echo "$RUNNER_TEMP/audit-tools/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/audit-tools/bin/semgrep" --version
+
+      - name: "执行源码检查"
+        env:
+          TARGET_REPO: ${{ inputs.repo_url }}
+          TARGET_VERSION: ${{ inputs.version }}
+          GH_API_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 audit_source.py

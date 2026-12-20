@@ -9,7 +9,7 @@ on:
         default: "https://github.com/stefankueng/grepWin"
         type: string
       version:
-        description: "Release 标签；测试时建议指定版本"
+        description: "Release 标签；建议明确指定版本"
         required: true
         default: "2.1.12"
         type: string
@@ -28,6 +28,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
 
+    outputs:
+      semgrep_status: ${{ steps.semgrep.outcome }}
+      tools_status: ${{ steps.tools.outcome }}
+      scan_status: ${{ steps.execute.outcome }}
+
     steps:
       - name: "读取检测平台"
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -43,6 +48,7 @@ jobs:
             source-audit-pip-Linux-X64-
 
       - name: "准备 Semgrep"
+        id: semgrep
         continue-on-error: true
         timeout-minutes: 6
         shell: bash
@@ -76,6 +82,7 @@ jobs:
           } > all-output/tools-prepare.txt 2>&1
 
       - name: "执行所有无 VirusTotal 密钥的检查"
+        id: execute
         env:
           TARGET_REPO: ${{ inputs.repo_url }}
           TARGET_VERSION: ${{ inputs.version }}
@@ -85,9 +92,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # 旧源码程序仍需要这个环境变量。
+          # 写到临时文件，避免在网页显示重复的源码摘要。
+          export GITHUB_STEP_SUMMARY="$RUNNER_TEMP/source-summary-internal.md"
           python3 audit_all.py scan
 
-      - name: "保存扫描结果"
+      - name: "保存内部扫描证据"
         if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -99,11 +109,11 @@ jobs:
           if-no-files-found: error
 
   report:
-    name: "VirusTotal 查询与统一中文报告"
+    name: "生成一份可复制给 AI 的报告"
     needs: scan
     if: ${{ always() }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 6
+    timeout-minutes: 8
 
     steps:
       - name: "读取报告程序"
@@ -112,38 +122,65 @@ jobs:
           persist-credentials: false
 
       - name: "取得本次扫描结果"
+        id: download
         continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: all-scan-results
           path: received
 
-      - name: "整理状态文件"
+      - name: "整理内部状态与证据"
         if: ${{ always() }}
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p all-output
+          mkdir -p all-output audit-output
+
           if [ -d received/all-output ]; then
             cp -a received/all-output/. all-output/
           elif [ -f received/state.json ]; then
             cp -a received/. all-output/
           fi
 
-      - name: "查询安装包哈希并生成总报告"
+          if [ -d received/audit-output ]; then
+            cp -a received/audit-output/. audit-output/
+          fi
+
+      - name: "查询 VirusTotal 历史记录"
+        id: vt
         if: ${{ always() }}
+        continue-on-error: true
+        timeout-minutes: 3
         env:
           VT_API_KEY: ${{ secrets.VT_API_KEY }}
         shell: bash
         run: |
           set -euo pipefail
-          python3 audit_all.py vt
+          # 原程序生成内部总报告，但不重复显示网页摘要。
+          env -u GITHUB_STEP_SUMMARY python3 audit_all.py vt
 
-      - name: "保存统一中文总报告"
+      - name: "生成单一文本报告并显示在摘要页"
+        if: ${{ always() }}
+        env:
+          TARGET_REPO: ${{ inputs.repo_url }}
+          TARGET_VERSION: ${{ inputs.version }}
+          TARGET_ASSET: ${{ inputs.asset_name }}
+          SCAN_JOB_STATUS: ${{ needs.scan.result }}
+          SCAN_STEP_STATUS: ${{ needs.scan.outputs.scan_status }}
+          SEMGREP_STATUS: ${{ needs.scan.outputs.semgrep_status }}
+          TOOLS_STATUS: ${{ needs.scan.outputs.tools_status }}
+          DOWNLOAD_STATUS: ${{ steps.download.outcome }}
+          VT_STEP_STATUS: ${{ steps.vt.outcome }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 make_ai_report.py
+
+      - name: "保存唯一的最终报告文件"
         if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: full-audit-report
-          path: all-output/
+          name: AI-review-report
+          path: all-output/AI审查报告.txt
           retention-days: 3
           if-no-files-found: error

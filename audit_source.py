@@ -143,6 +143,125 @@ def extract(data):
     if removed:
         note(f"[说明] 已移除 {removed} 个目标项目的 Semgrep 忽略文件。")
 
+def clamav_scan():
+    note("")
+    note("【ClamAV 源码杀毒扫描】")
+
+    if os.environ.get("CLAM_PREP_STATUS") != "success":
+        note("[未执行] ClamAV 安装或病毒库更新未成功。")
+        gaps.append("ClamAV 准备失败，没有执行杀毒扫描")
+        return
+
+    clean_env = dict(os.environ)
+    for key in ("GH_API_TOKEN", "GITHUB_TOKEN", "VT_API_KEY"):
+        clean_env.pop(key, None)
+    clean_env["LC_ALL"] = "C"
+
+    try:
+        version = subprocess.run(
+            ["clamscan", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=clean_env,
+        )
+        if version.returncode != 0:
+            raise RuntimeError("无法读取 ClamAV 版本")
+
+        note("工具与病毒库信息：" + version.stdout.strip()[:300])
+        note("病毒库更新步骤已成功；版本与数据库日期见上方。")
+
+        log_path = OUTPUT / "clamav-source.txt"
+        command = [
+            "clamscan",
+            "--recursive=yes",
+            "--infected",
+            "--stdout",
+            "--max-filesize=100M",
+            "--max-scansize=250M",
+            "--max-recursion=20",
+            "--alert-exceeds-max=yes",
+            str(SOURCE),
+        ]
+
+        with log_path.open("w", encoding="utf-8") as log:
+            result = subprocess.run(
+                command,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                timeout=180,
+                env=clean_env,
+            )
+
+        with log_path.open("r", encoding="utf-8", errors="replace") as log:
+            text = log.read(256 * 1024)
+            truncated = bool(log.read(1))
+
+        note("ClamAV 退出码：" + str(result.returncode))
+
+        for label in (
+            "Scanned directories",
+            "Scanned files",
+            "Infected files",
+            "Total errors",
+            "Data scanned",
+            "Time",
+        ):
+            match = re.search(
+                r"^" + re.escape(label) + r":\s*(.*)$",
+                text,
+                re.MULTILINE,
+            )
+            if match:
+                note(label + "：" + match.group(1)[:150])
+
+        found = [
+            row.replace(str(SOURCE) + "/", "")
+            for row in text.splitlines()
+            if row.rstrip().endswith(" FOUND")
+        ]
+        for row in found[:10]:
+            note("- 引擎告警：" + row[:500])
+
+        if len(found) > 10:
+            note("其余告警见 clamav-source.txt。")
+
+        scanned = re.search(r"^Scanned files:\s*(\d+)", text, re.MULTILINE)
+        errors = re.search(r"^Total errors:\s*(\d+)", text, re.MULTILINE)
+
+        if result.returncode == 0:
+            note("[完成] 本次 ClamAV 未报告威胁匹配。")
+        elif result.returncode == 1:
+            note("[告警] ClamAV 报告了匹配，需要核实。")
+            note("匹配可能是恶意特征、测试样本或扫描限制告警。")
+        else:
+            note("[失败] ClamAV 未正常完成。")
+            gaps.append("ClamAV 扫描异常退出")
+
+        if not scanned or int(scanned.group(1)) == 0:
+            gaps.append("ClamAV 未确认实际扫描到文件")
+
+        if errors and int(errors.group(1)) > 0:
+            gaps.append("ClamAV 存在文件扫描错误")
+
+        if re.search(r"\b(?:ERROR|WARNING)\b", text):
+            gaps.append("ClamAV 日志包含错误或警告，请查看详情")
+
+        if "Heuristics.Limits.Exceeded" in text:
+            gaps.append("ClamAV 遇到扫描大小或层级限制，覆盖不完整")
+
+        if truncated:
+            gaps.append("ClamAV 日志较长，中文摘要未读取全部日志")
+
+        note("说明：未检出不代表安全；加密、混淆及未知威胁可能漏检。")
+        note("ClamAV 可解析部分容器格式，但不会运行目标程序。")
+
+    except subprocess.TimeoutExpired:
+        note("[未完成] ClamAV 扫描超时。")
+        gaps.append("ClamAV 超时，扫描结果不完整")
+    except Exception as exc:
+        note("[失败] ClamAV 无法正常执行：" + str(exc)[:200])
+        gaps.append("ClamAV 扫描发生技术失败")
 
 RULES = [
     (
@@ -398,6 +517,7 @@ try:
     extract(raw)
     behavior_scan()
     semgrep_scan()
+    clamav_scan()
 
 except Exception as exc:
     technical_failure = True

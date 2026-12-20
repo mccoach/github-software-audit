@@ -300,6 +300,23 @@ def semgrep_scan():
             gaps.append(f"Semgrep 返回异常退出码 {completed.returncode}")
         if errors:
             gaps.append(f"Semgrep 报告 {len(errors)} 条扫描错误")
+            note("扫描错误详情（最多显示 10 条）：")
+            for error in errors[:10]:
+                if not isinstance(error, dict):
+                    note("- 无法识别的错误格式")
+                    continue
+
+                error_type = str(error.get("type", "未知类型"))
+                error_path = str(error.get("path", "未提供路径"))
+                error_path = error_path.replace(str(SOURCE) + "/", "")
+                message = str(error.get("message", "未提供说明"))
+                message = message.replace(str(SOURCE) + "/", "")
+                message = " ".join(message.split())[:400]
+
+                note(f"- 类型：{error_type}")
+                note(f"  文件：{error_path}")
+                note(f"  说明：{message}")
+
         if scanned == 0:
             gaps.append("Semgrep 未报告实际扫描文件")
 

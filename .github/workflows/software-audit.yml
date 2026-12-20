@@ -122,3 +122,52 @@ jobs:
           path: package-output/report.txt
           retention-days: 3
           if-no-files-found: warn
+
+  package-clamav:
+    name: "实际安装包 ClamAV 扫描"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+
+    steps:
+      - name: "读取检测平台程序"
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: "准备 ClamAV 并更新病毒库"
+        id: clam-prep
+        continue-on-error: true
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo timeout 120 apt-get update -qq
+          sudo timeout 180 apt-get install -y clamav clamav-freshclam
+          sudo systemctl stop clamav-freshclam.service || true
+          sudo sed -i '/^[[:space:]]*NotifyClamd[[:space:]]/d' /etc/clamav/freshclam.conf
+          sudo timeout 180 freshclam --stdout
+          clamscan --version
+
+      - name: "下载指定安装包并扫描"
+        env:
+          TARGET_REPO: ${{ inputs.repo_url }}
+          TARGET_VERSION: ${{ inputs.version }}
+          TARGET_ASSET: ${{ inputs.asset_name }}
+          GH_API_TOKEN: ${{ github.token }}
+          PACKAGE_MODE: clamav
+          CLAM_PREP_STATUS: ${{ steps.clam-prep.outcome }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 audit_package.py
+
+      - name: "保存安装包 ClamAV 报告"
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: package-clamav-report
+          path: |
+            package-output/report.txt
+            package-output/clamav-package.txt
+          retention-days: 3
+          if-no-files-found: warn

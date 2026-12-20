@@ -1,4 +1,4 @@
-name: "03 软件统一检查"
+name: "00 常用：软件安装前检查"
 
 on:
   workflow_dispatch:

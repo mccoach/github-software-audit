@@ -3,6 +3,7 @@ import re
 import json
 import html
 import hashlib
+import subprocess
 import pathlib
 import urllib.request
 import urllib.error
@@ -13,11 +14,11 @@ OUTPUT = pathlib.Path("package-output")
 OUTPUT.mkdir(exist_ok=True)
 LIMIT = 200 * 1024 * 1024
 lines = [
-    "实际安装包检查报告：哈希与 VirusTotal 查询",
+    "实际安装包检查报告：哈希与指定检查模式",
     "时间：" + datetime.now(timezone.utc).isoformat(),
     "",
     "没有运行、安装、解压目标安装包。",
-    "本阶段只查询 VirusTotal 哈希，不上传安装包。",
+    "本任务按配置执行 VirusTotal 哈希查询或 ClamAV 扫描，不上传安装包。",
     "",
 ]
 failed = False
@@ -44,6 +45,123 @@ def github(path):
         },
     )
 
+def scan_package(destination):
+    lines.append("")
+    lines.append("【ClamAV 实际安装包扫描】")
+
+    if os.environ.get("CLAM_PREP_STATUS") != "success":
+        raise RuntimeError("ClamAV 安装或病毒库更新未成功，未执行扫描")
+
+    # 扫描器子进程不继承 GitHub 令牌或其他环境密钥。
+    scanner_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": os.environ["RUNNER_TEMP"],
+        "TMPDIR": os.environ["RUNNER_TEMP"],
+        "LC_ALL": "C",
+    }
+
+    version = subprocess.run(
+        ["/usr/bin/clamscan", "--version"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        env=scanner_env,
+    )
+    if version.returncode != 0:
+        raise RuntimeError("无法读取 ClamAV 版本，未执行扫描")
+
+    lines.append("工具与病毒库信息：" + version.stdout.strip()[:300])
+
+    log_path = OUTPUT / "clamav-package.txt"
+    try:
+        with log_path.open("w", encoding="utf-8") as log:
+            result = subprocess.run(
+                [
+                    "/usr/bin/clamscan",
+                    "--infected",
+                    "--stdout",
+                    "--max-filesize=200M",
+                    "--max-scansize=500M",
+                    "--max-recursion=20",
+                    "--max-files=10000",
+                    "--alert-exceeds-max=yes",
+                    "--alert-encrypted=yes",
+                    str(destination),
+                ],
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                timeout=180,
+                env=scanner_env,
+            )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("ClamAV 扫描超时，结果不完整") from None
+
+    with log_path.open("r", encoding="utf-8", errors="replace") as log:
+        text = log.read(256 * 1024)
+        truncated = bool(log.read(1))
+
+    lines.append("ClamAV 退出码：" + str(result.returncode))
+    for label in (
+        "Scanned files",
+        "Infected files",
+        "Total errors",
+        "Data scanned",
+        "Time",
+    ):
+        match = re.search(
+            r"^" + re.escape(label) + r":\s*(.*)$",
+            text,
+            re.MULTILINE,
+        )
+        if match:
+            lines.append(label + "：" + match.group(1)[:150])
+
+    for row in [
+        row for row in text.splitlines()
+        if row.rstrip().endswith(" FOUND")
+    ][:10]:
+        lines.append(
+            "- 引擎告警："
+            + row.replace(str(destination), "选定安装包")[:500]
+        )
+
+    scanned = re.search(r"^Scanned files:\s*(\d+)", text, re.MULTILINE)
+    errors = re.search(r"^Total errors:\s*(\d+)", text, re.MULTILINE)
+    limits = "Heuristics.Limits.Exceeded" in text
+    encrypted = "Heuristics.Encrypted" in text
+
+    lines.append("扫描详情保存于 clamav-package.txt。")
+    lines.append("不运行目标软件；扫描器会尝试解析其支持的容器格式。")
+    lines.append("扫描文件数不等于安装包内部所有文件均已检查。")
+    lines.append("不支持的格式、混淆或未知威胁仍可能造成漏检。")
+
+    if limits:
+        lines.append("[覆盖受限] 遇到扫描大小、文件数或层级限制。")
+    if encrypted:
+        lines.append("[覆盖受限] 检测到加密内容，无法完整检查。")
+
+    if result.returncode == 1:
+        lines.append("[告警] 存在匹配，需核实具体特征。")
+        lines.append("匹配可能是威胁特征，也可能是加密或限制告警。")
+        raise RuntimeError("ClamAV 存在告警，不能标为无告警完成")
+
+    if result.returncode != 0:
+        raise RuntimeError("ClamAV 异常退出，扫描未正常完成")
+
+    if not scanned or int(scanned.group(1)) == 0:
+        raise RuntimeError("未确认 ClamAV 实际扫描到文件")
+
+    if (
+        truncated
+        or (errors and int(errors.group(1)) > 0)
+        or re.search(r"\b(?:ERROR|WARNING)\b", text)
+        or limits
+        or encrypted
+    ):
+        raise RuntimeError("ClamAV 日志存在错误、警告或覆盖限制")
+
+    lines.append("[完成] 本次 ClamAV 未报告威胁匹配。")
+    lines.append("结论仅限本次扫描，不是安全保证。")
 
 def run():
     target = os.environ["TARGET_REPO"].strip().rstrip("/")
@@ -170,6 +288,10 @@ def run():
         else:
             lines.append("[未覆盖] GitHub 未提供附件摘要用于额外比对。")
 
+        if os.environ.get("PACKAGE_MODE", "vt") == "clamav":
+            scan_package(destination)
+            return
+        
         key = os.environ.get("VT_API_KEY", "").strip()
         if not key:
             lines.append("[未执行] 未配置 VirusTotal 密钥。")
@@ -240,7 +362,7 @@ except Exception as exc:
 lines.extend([
     "",
     "【本阶段未覆盖】",
-    "- ClamAV、数字签名、依赖漏洞和安装包内部内容。",
+    "- 数字签名、依赖漏洞和安装包内部内容的完整审查；本任务只执行指定模式，其他模式结果请查看对应任务。",
     "- 软件实际运行行为和信息传输是否必要。",
     "- 无法证明安装包与源码一致。",
     "- 本报告与源码报告分别选取 Release；请核对实际版本是否相同。",

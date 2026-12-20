@@ -1,0 +1,149 @@
+name: "01 平台自检"
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_url:
+        description: "用于测试的公开 GitHub 仓库地址"
+        required: true
+        default: "https://github.com/microsoft/PowerToys"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  self-test:
+    name: "检查运行环境和联网配置"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - name: "生成中文自检报告"
+        env:
+          TARGET_REPO: ${{ inputs.repo_url }}
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+          GH_API_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+          import json
+          import html
+          import urllib.request
+          import urllib.error
+          from datetime import datetime, timezone
+
+          lines = [
+              "GitHub 软件检测平台：基础自检报告",
+              "时间：" + datetime.now(timezone.utc).isoformat(),
+              "",
+              "说明：本次只检查配置，不代表目标软件安全。",
+              "没有下载源码、安装包，也没有运行目标软件。",
+              "",
+          ]
+          failures = []
+          pending = []
+
+          def request_json(url, headers):
+              req = urllib.request.Request(
+                  url,
+                  headers={"User-Agent": "github-software-audit", **headers},
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as response:
+                      return response.status, json.loads(response.read())
+              except urllib.error.HTTPError as exc:
+                  return exc.code, {}
+              except Exception:
+                  return 0, {}
+
+          lines.append("[完成] GitHub 云端环境和 Python 可正常运行。")
+
+          target = os.environ.get("TARGET_REPO", "").strip()
+          target = target.rstrip("/")
+          if target.endswith(".git"):
+              target = target[:-4]
+
+          match = re.fullmatch(
+              r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)",
+              target,
+          )
+
+          if not match or match.group(1) in (".", "..") or match.group(2) in (".", ".."):
+              lines.append("[失败] 仓库地址格式不正确。")
+              failures.append("仓库地址")
+          else:
+              owner, repo = match.groups()
+              lines.append("测试对象：" + target)
+              status, data = request_json(
+                  f"https://api.github.com/repos/{owner}/{repo}",
+                  {
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": "Bearer " + os.environ["GH_API_TOKEN"],
+                  },
+              )
+              if status == 200:
+                  if data.get("private"):
+                      lines.append("[失败] 本平台当前只处理公开仓库。")
+                      failures.append("仓库公开性")
+                  else:
+                      lines.append("[完成] 可以读取目标公开仓库信息。")
+                      lines.append("GitHub 返回的仓库名称：" + str(data.get("full_name")))
+              else:
+                  lines.append(f"[失败] GitHub 查询未成功，HTTP 状态：{status}。")
+                  failures.append("GitHub 查询")
+
+          key = os.environ.get("VT_API_KEY", "").strip()
+          if not key:
+              lines.append("[失败] 未找到 VT_API_KEY，请检查 Repository secrets。")
+              failures.append("VirusTotal 密钥配置")
+          else:
+              lines.append("[完成] 已读取 VT_API_KEY；密钥不会显示在报告中。")
+              empty_file_sha256 = (
+                  "e3b0c44298fc1c149afbf4c8996fb924"
+                  "27ae41e4649b934ca495991b7852b855"
+              )
+              status, data = request_json(
+                  "https://www.virustotal.com/api/v3/files/" + empty_file_sha256,
+                  {"x-apikey": key},
+              )
+              if status == 200:
+                  lines.append("[完成] VirusTotal 接口查询成功。")
+              elif status == 404:
+                  lines.append("[待确认] VirusTotal 返回无记录；服务可达，但尚未完整验证查询结果。")
+                  pending.append("VirusTotal 查询结果")
+              elif status == 429:
+                  lines.append("[待确认] VirusTotal 请求限流或额度不足，稍后重新运行。")
+                  pending.append("VirusTotal 额度")
+              elif status in (401, 403):
+                  lines.append(f"[失败] VirusTotal 拒绝访问，HTTP 状态：{status}。")
+                  lines.append("请检查密钥是否复制正确，以及账号是否完成验证。")
+                  failures.append("VirusTotal 访问")
+              else:
+                  lines.append(f"[失败] VirusTotal 查询未成功，HTTP 状态：{status}。")
+                  failures.append("VirusTotal 查询")
+
+          lines.append("")
+          if failures:
+              lines.append("结论：自检发现问题，需要修复后继续。")
+          elif pending:
+              lines.append("结论：基础环境可用，但有待确认项。")
+          else:
+              lines.append("结论：基础自检通过，可以继续配置检测程序。")
+
+          lines.append("")
+          lines.append("未检查：源码、依赖、安装包、软件运行行为。")
+          report = "\n".join(lines)
+
+          print(report)
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
+              output.write("## 平台自检报告\n\n")
+              output.write("<pre>" + html.escape(report) + "</pre>\n")
+
+          if failures:
+              sys.exit(1)
+          PY

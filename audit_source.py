@@ -88,9 +88,13 @@ def extract(data):
                 path.is_absolute()
                 or ".." in path.parts
                 or "\\" in item.filename
-                or len(path.parts) < 2
             ):
                 raise RuntimeError("源码压缩包包含不符合要求的路径")
+
+            if len(path.parts) < 2:
+                if item.is_dir():
+                    continue
+                raise RuntimeError("源码压缩包包含异常的顶层文件")
 
             relative = pathlib.PurePosixPath(*path.parts[1:])
             mode = item.external_attr >> 16

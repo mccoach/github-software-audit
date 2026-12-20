@@ -13,6 +13,11 @@ on:
         required: true
         default: "latest"
         type: string
+      asset_name:
+        description: "安装包完整文件名；首次可留空查看附件列表"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -66,5 +71,37 @@ jobs:
             audit-output/report.txt
             audit-output/semgrep.json
             audit-output/semgrep-errors.txt
+          retention-days: 3
+          if-no-files-found: warn
+  
+  package-audit:
+    name: "安装包哈希与 VirusTotal 查询"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+
+    steps:
+      - name: "读取检测平台程序"
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: "下载指定附件并查询哈希"
+        env:
+          TARGET_REPO: ${{ inputs.repo_url }}
+          TARGET_VERSION: ${{ inputs.version }}
+          TARGET_ASSET: ${{ inputs.asset_name }}
+          GH_API_TOKEN: ${{ github.token }}
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 audit_package.py
+
+      - name: "保存安装包阶段报告"
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: package-audit-report
+          path: package-output/report.txt
           retention-days: 3
           if-no-files-found: warn
